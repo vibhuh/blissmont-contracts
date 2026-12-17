@@ -877,6 +877,11 @@ message Product {
   string unit_price_str = 5; // decimal
   string tax_rate_str   = 6; // decimal e.g. "0.18"
   string hsn            = 7;
+  // uom_code — the item's sales UOM (e.g. "KG", "GRM", "NOS"), mirrored from
+  // pos.v1.ProductCacheItem.uom_code by the engine's product-sync mapper. The
+  // shell derives isWeighed/isPricedInGrams from this; empty means "no UOM on
+  // the item" (treated as a non-weighed, whole-unit product).
+  string uom_code       = 8;
 }
 
 // ── Customer lookup (v1.21.0) ─────────────────────────────────────────────────
