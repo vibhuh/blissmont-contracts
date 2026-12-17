@@ -259,6 +259,8 @@ message Event {
     ProductList         product_list          = 23; // reply to ListProducts (search catalogue)
     // ── Customer lookup (v1.21.0) ──
     CustomerLookupResults customer_lookup_results = 24; // reply to LookupCustomers
+    // ── Weighing scale (v1.29.0) ──
+    ScaleReading        scale_reading        = 25; // latest weight off the counter scale
   }
 }
 
@@ -889,4 +891,38 @@ message CustomerRecord {
   string id    = 1; // pos_customers.id (UUID)
   string name  = 2; // display name
   string phone = 3; // optional — shown in the picker to distinguish duplicates
+}
+
+// ── Weighing scale (v1.29.0) ──────────────────────────────────────────────────
+//
+// ScaleReading is the engine's latest reading from the counter's weighing scale.
+// It is DEVICE-DOMAIN only: the scale hangs off this box's serial port, the
+// engine owns the port (raw device I/O never happens in the shell, exactly as
+// for the receipt printer), and no server concern appears here.
+//
+// Pushed when the (weight, stable, connected) triple CHANGES — never per serial
+// frame. A retail scale streams several frames a second for as long as it is
+// powered, so a per-frame event would flood the Session stream and the shell's
+// event queue even with an empty cart. The shell renders the last value it was
+// given and nothing else; it must not poll.
+//
+// weight_grams_str is a DECIMAL STRING in the family convention, carrying the
+// digits the scale reported rather than a float, so the displayed weight is the
+// weighed weight and not a binary approximation of it.
+//
+// `stable` is resolved by the ENGINE from whichever stability mode this device is
+// configured for — a settled flag inside the frame, or N identical consecutive
+// frames — because that fork is per scale VENDOR and belongs with the port, not
+// in the UI. The shell must not re-derive it and must not let a weighed line be
+// committed while it is false.
+//
+// `connected` distinguishes "the pan is empty" from "there is no scale": an
+// unplugged scale and a zeroed one both report 0 g, and a UI that cannot tell
+// them apart turns one fault into two. False means the engine currently has no
+// open port (not configured, unplugged, or mid-reopen); weight_grams_str is then
+// empty and `stable` is false.
+message ScaleReading {
+  string weight_grams_str = 1; // decimal grams, exactly as reported; empty when disconnected
+  bool   stable           = 2; // settled, per this device's configured stability mode
+  bool   connected        = 3; // the engine holds an open port to the scale
 }
