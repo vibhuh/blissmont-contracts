@@ -212,6 +212,16 @@ message ProductCacheItem {
   // Empty means the item has no UOM set; the device omits the unit column for that line.
   // Additive in v1.23.0; tags 1–11 frozen.
   string   uom_code          = 12;
+  // uom_factor_to_base mirrors units_of_measure.conversion_factor_to_base for the
+  // item's sales_uom_id, UNCHANGED — not a new conversion, the existing tenant UOM
+  // master's own factor, projected read-only. For the "weight" category its base
+  // unit is KG, so this is literally "how many KG is one sales unit" (e.g. "1" for
+  // KG itself, "0.001" for GM) — exactly what the engine's weighed-line conversion
+  // needs (pos.v1.ProductCacheItem.uom_code's sibling; terminal.v1.AddWeighedLine,
+  // v1.31.0) to turn a scale's grams into the item's billed quantity, with zero new
+  // conversion logic. Empty/zero when the item has no sales UOM (matches uom_code's
+  // emptiness, same row, same join). Additive in v1.31.0; tags 1–12 frozen.
+  string   uom_factor_to_base = 13;
 }
 
 // ── Orders ────────────────────────────────────────────────────────────────────
