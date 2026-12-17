@@ -69,11 +69,26 @@ message Command {
     //    device_settings SQLite table, applied live by the engine.
     SetDeviceConfig     set_device_config    = 33;
     PrintTestPage       print_test_page      = 34;
+    // ── Weighing scale (v1.31.0) — see AddWeighedLine below. ──
+    AddWeighedLine      add_weighed_line     = 35;
   }
 }
 
 message ScanItem            { string barcode = 1; }
 message AddLine             { string item_id = 1; string qty_str = 2; }
+// AddWeighedLine dispatches a scale reading as a line, distinct from AddLine
+// because its quantity is NOT yet in the item's sales unit — it is the engine's
+// weight_grams_str (terminal.v1.ScaleReading, always grams, v1.29.0), verbatim.
+// The engine — never the shell — converts grams into the item's sales-unit
+// quantity using the item's synced UOM conversion factor
+// (pos.v1.ProductCacheItem.uom_factor_to_base, the existing tenant UOM master's
+// units_of_measure.conversion_factor_to_base, projected unchanged), then posts
+// the line exactly as AddLine would with the converted qty_str. Reusing AddLine's
+// qty_str field for a raw gram reading was the shortcut this message replaces:
+// it conflated "quantity in the sales unit" with "grams off the scale", which is
+// only ever the same number for a gram-priced item and silently wrong for every
+// other weighed unit (e.g. a kilogram-priced item billed 1000x short).
+message AddWeighedLine       { string item_id = 1; string weight_grams_str = 2; }
 message SetQty              { int32 line_no = 1; string qty_str = 2; }
 message SetLineDiscount     { int32 line_no = 1; string discount_str = 2; }
 message SetUnitPriceOverride{ int32 line_no = 1; string price_str = 2; }
