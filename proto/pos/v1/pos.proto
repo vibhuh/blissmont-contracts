@@ -164,12 +164,32 @@ message OpenShiftRequest {
   string opening_cash_str = 3; // decimal string e.g. "5000.00"
   string client_ref       = 4; // device-local idempotency key; replay returns the same shift
   string shift_master_id  = 5; // SCHEDULED-mode classification (UUID); empty in SINGLE/MULTIPLE (v1.10.0)
+  // WHEN the cashier opened the drawer, by the till's clock — RFC3339, carrying
+  // an explicit offset (the engine writes UTC, i.e. a `Z`). Read verbatim from
+  // the persisted shift row, never recomposed at upload time: this call may be
+  // replaying a shift opened before an offline gap, and the only clock that was
+  // present when the drawer opened is the till's.
+  //
+  // This is the same stance SubmitOrderRequest.order_date already takes, and it
+  // closes the asymmetry that made a shift's times the SERVER's: an offline
+  // shift synced the next morning used to be stamped `now()`, so the day's cash
+  // accountability and its Z-report disagreed about when the shift existed.
+  //
+  // Empty = a pre-v1.33.0 client, which the server still stamps with its own
+  // clock exactly as before.
+  // Additive in v1.33.0; tags 1–5 frozen.
+  string opened_at_device = 6; // RFC3339, offset-bearing
 }
 
 message CloseShiftRequest {
   string shift_id         = 1; // UUID
   string closing_cash_str = 2;
   repeated Denomination denominations = 3;
+  // WHEN the cashier closed the drawer, by the till's clock. Same contract,
+  // same reason and same empty-means-pre-v1.33.0 fallback as
+  // OpenShiftRequest.opened_at_device.
+  // Additive in v1.33.0; tags 1–3 frozen.
+  string closed_at_device = 4; // RFC3339, offset-bearing
 }
 
 message Denomination {
@@ -264,7 +284,14 @@ message OrderLine {
   string item_id        = 1;
   string sku            = 2;
   string description    = 3;
-  int32  quantity       = 4;
+  // DEPRECATED — superseded by quantity_str (v1.33.0). A weighed line's quantity
+  // is not an integer: 0.092 kg of fish truncates to 0 here, and the server
+  // refuses a non-positive quantity outright, so the bill never reaches the
+  // ledger at all. Kept on the wire, and READ BY THE SERVER ONLY WHEN
+  // quantity_str IS EMPTY, so a till that predates v1.33.0 keeps selling whole
+  // units exactly as it did. A v1.33.0+ engine sends quantity_str and leaves
+  // this at its proto3 zero.
+  int32  quantity       = 4 [deprecated = true];
   string unit_price_str = 5;
   string discount_str   = 6;
   string tax_rate_str   = 7;
@@ -280,6 +307,23 @@ message OrderLine {
   // a till older than device schema v10, or an item with no MRP).
   // Additive in v1.19.0; tags 1–7 frozen.
   string mrp_str        = 8; // decimal, tax-inclusive; empty if none
+  // The quantity this line was billed at, as a DECIMAL STRING in the item's own
+  // sales unit — the till's number, verbatim. pos_order_lines.quantity is
+  // numeric(20,4) and has been since the table was created; `quantity` (4) was
+  // the only integer left in the chain, and it is the one the scale's reading
+  // died in.
+  //
+  // How many decimals are legal is NOT settled here. It is the item's sales
+  // unit's own units_of_measure.decimal_places (capped at 3 by
+  // chk_uom_decimal_places), judged server-side by the SQL function
+  // item_qty_checked that every other document type is already judged by — one
+  // rulebook, not a second copy on the wire.
+  //
+  // Empty = "this client does not speak quantity_str"; the server then falls
+  // back to `quantity` (4). It is never empty from a v1.33.0+ engine, which is
+  // why the fallback cannot be reached by a till that has one.
+  // Additive in v1.33.0; tags 1–8 frozen.
+  string quantity_str   = 9; // decimal, in the item's sales unit
 }
 
 // Payment is one tender on the bill.
@@ -356,17 +400,40 @@ message SubmitRefundRequest {
   // Empty = a pre-A2 client, which the server numbers as it did before.
   // Additive in v1.20.0; tags 1–5 frozen.
   string credit_note_no = 6;
+  // WHEN the refund was given, by the till's clock — RFC3339, offset-bearing,
+  // read verbatim from the persisted refund row.
+  //
+  // This one decides a BUSINESS DAY, not just a timestamp: the server derives
+  // pos_refunds.business_date from it through pos_store_business_date(store, at)
+  // — the store's own zone, rolled back by its eod_cutoff_time — exactly as an
+  // order's business_date is derived from order_date. A refund given at 23:52
+  // and synced after midnight used to land on the NEXT day's Z-report and GL
+  // consolidation, which is a day whose cash never moved.
+  //
+  // Empty = a pre-v1.33.0 client, which the server still stamps with its own
+  // clock exactly as before.
+  // Additive in v1.33.0; tags 1–6 frozen.
+  string refunded_at_device = 7; // RFC3339, offset-bearing
 }
 
 message RefundLine {
   string order_line_id = 1;
-  int32  quantity      = 2;
+  // DEPRECATED — superseded by quantity_str (v1.33.0), for the same reason
+  // OrderLine.quantity is: half a weighed line is 0.046 kg, which is not an
+  // integer. Read by the server ONLY when quantity_str is empty.
+  int32  quantity      = 2 [deprecated = true];
   // Inverted restock flag: false (the proto3 zero value) = return the goods to
   // stock at the ORIGINAL sale cost (Phase 1 D4), matching the DB default
   // (pos_refund_lines.restock DEFAULT true) and the behavior of clients that
   // predate the field. true = damaged/not restockable — no stock movement, the
   // cost correctly stays in COGS.
   bool   no_restock    = 3;
+  // The quantity being refunded, as a DECIMAL STRING in the item's sales unit —
+  // the same stance, the same column type (pos_refund_lines.quantity is
+  // numeric(20,4)) and the same server-side decimal rule as
+  // OrderLine.quantity_str. Empty = fall back to `quantity` (2).
+  // Additive in v1.33.0; tags 1–3 frozen.
+  string quantity_str  = 4; // decimal, in the item's sales unit
 }
 
 message SubmitRefundResponse {
