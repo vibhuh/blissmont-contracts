@@ -71,6 +71,10 @@ message Command {
     PrintTestPage       print_test_page      = 34;
     // ── Weighing scale (v1.31.0) — see AddWeighedLine below. ──
     AddWeighedLine      add_weighed_line     = 35;
+    // ── Device settings (v1.32.0) — the till's own hardware, set from its
+    //    Settings page instead of by editing the install config file as root.
+    SetScaleConfig      set_scale_config     = 36;
+    ListDevicePorts     list_device_ports    = 37;
   }
 }
 
@@ -224,6 +228,18 @@ message SetDeviceConfig {
   int32                     paper_width_mm      = 1; // 0 = unchanged; valid: 58, 80, 104
   google.protobuf.BoolValue auto_print_override = 2; // absent = clear override
   int32                     copies              = 3; // 0 = unchanged; valid: 1-2
+  // printer_device (v1.32.0) is the OS path the receipt printer hangs off
+  // (e.g. "/dev/usb/lp0"). Empty = unchanged, the same "leave it alone" shape
+  // paper_width_mm uses, so a screen that only changes the width need not
+  // re-send the path it did not touch.
+  //
+  // It is accepted only on a till whose print TRANSPORT is enabled
+  // (TerminalConfig.printer_enabled). On a box configured with no printer the
+  // engine holds a logging stub, and accepting a device path there would let
+  // the screen display a node that nothing writes to — a setting that reads as
+  // applied and is not. The engine rejects it instead
+  // (PRINTER_TRANSPORT_DISABLED).
+  string                    printer_device      = 4;
 }
 // PrintTestPage (v1.22.0). Engine prints ESC @ reset + store name +
 // "Test print OK" + feed/cut. No layout dependency.
@@ -276,6 +292,8 @@ message Event {
     CustomerLookupResults customer_lookup_results = 24; // reply to LookupCustomers
     // ── Weighing scale (v1.29.0) ──
     ScaleReading        scale_reading        = 25; // latest weight off the counter scale
+    // ── Device settings (v1.32.0) ──
+    DevicePortsList     device_ports_list    = 26; // reply to ListDevicePorts
   }
 }
 
@@ -771,6 +789,31 @@ message TerminalConfig {
   int32  copies               = 64; // effective print copies (1 or 2); 0 = engine default (1)
   string receipt_layout_scope = 65; // "terminal" | "store" | "company" | "" (built-in default)
   string printer_device       = 66; // e.g. "/dev/usb/lp0"; empty = engine default
+
+  // ── Device-local weighing scale (v1.32.0) ──────────────────────────────────
+  // Like the printer trio above, these flow engine → shell only: they are the
+  // engine's OWN settings, read from its SQLite device_settings table over the
+  // install config's YAML defaults, never projected from a server snapshot.
+  // Tags 67–68 are the next free numbers (1–66 frozen).
+  //
+  // scale is the EFFECTIVE configuration currently driving the serial reader —
+  // what the port is actually opened with, after the install defaults and the
+  // device overrides have both been applied. Without it the scale section of a
+  // settings screen is write-only: it could change the baud rate but not show
+  // which one is in force, so checking a setting would mean changing it (the
+  // same reasoning the v1.24.0 printer block records).
+  //
+  // scale.enabled is ALSO the gate on the weighed-item prompt. Whether this
+  // till can weigh is a property of whether a scale is wired to THIS box and
+  // turned on, which is exactly what this says — so there is deliberately no
+  // separate tenant "sells by weight" flag, and the shell must not invent one.
+  ScaleSettings scale        = 67;
+  // printer_enabled reports whether the engine holds a real print transport at
+  // all, or the logging stub a box with no printer gets. The shell shows the
+  // printer section as unavailable rather than offering controls that would
+  // appear to apply and would not — and it is why SetDeviceConfig.printer_device
+  // is refused on such a box (see that field).
+  bool   printer_enabled      = 68;
 }
 
 // SaleColumn is one column of the terminal-local sale table (render choice). This
@@ -945,4 +988,140 @@ message ScaleReading {
   string weight_grams_str = 1; // decimal grams, exactly as reported; empty when disconnected
   bool   stable           = 2; // settled, per this device's configured stability mode
   bool   connected        = 3; // the engine holds an open port to the scale
+
+  // ── Why there is no usable reading (v1.32.0). Tags 1–3 are frozen. ──────────
+  //
+  // error is the engine's own diagnosis of the CURRENT fault, empty when the
+  // scale is reading normally. It exists because every fault used to look
+  // identical from the shell — `connected:false` with an empty weight — while
+  // the engine's log held the actual cause. A cashier (or an installer standing
+  // at the counter) cannot read the engine's log, so the one surface that knows
+  // the difference showed none of it.
+  //
+  // Two shapes reach here, and they differ in `connected`:
+  //   · connected = false — the port could not be OPENED. "Permission denied",
+  //     "device busy", "no such file". Measured on the counter 2026-12-17: a
+  //     perfectly healthy scale that the till user simply lacked group
+  //     permission to read, indistinguishable at the screen from no scale.
+  //   · connected = true  — the port is open and BYTES ARE ARRIVING, but none of
+  //     them form a frame this configuration can read. That is a wrong
+  //     terminator / weight_pattern / baud_rate, and it is the one fault whose
+  //     cause is a setting on this very screen.
+  //
+  // remedy is the operator ACTION that fixes it, empty when there is no single
+  // obvious one — in which case the error alone is shown rather than a guess.
+  // It is carried rather than derived shell-side because the engine is what
+  // knows the error's cause (a library error CODE, not its wording), and a
+  // second guess at the view layer would drift from the first.
+  string error            = 4;
+  string remedy           = 5;
+}
+
+// ── Device settings (v1.32.0) ─────────────────────────────────────────────────
+// Appended at end-of-file so message indices stay append-only (protoc-gen-go
+// hardcodes message indices; a minimal pb.go diff is the point).
+//
+// Why these exist at all: every one of the scale's serial parameters used to be
+// reachable only by editing /etc/blissmont/config.yaml as root and restarting
+// the engine. That is not a thing a shopkeeper can do, it cannot be verified
+// from the counter, and it put the one setting whose being wrong LOOKS LIKE A
+// WORKING SCALE (weight_unit — every reading arrives, stable, off by 1000×)
+// behind a text editor. The install config stays exactly as it was: it is the
+// install DEFAULT, and a device override wins over it, the same precedence the
+// printer's paper width has had since v1.24.0.
+
+// ScaleSettings is one complete weighing-scale configuration. It is used in BOTH
+// directions — SetScaleConfig carries it to the engine, TerminalConfig.scale
+// carries the effective one back — deliberately: a settings screen round-trips
+// exactly the shape it was shown, and two near-identical messages for the two
+// directions is how the read and the write drift apart.
+//
+// EVERY FIELD IS A WHOLE-CONFIG REPLACE, NOT A PATCH. A zero / empty field means
+// "use this device's default for it" (the same default table the install config
+// applies to an omitted YAML key), never "leave the previous value alone". The
+// screen holds the whole form and sends the whole form, so a partial write is
+// not a shape anything needs — and making absent mean "unchanged" would leave no
+// way to put a field BACK to its default.
+//
+// The engine validates these with the one validator it already compiles the
+// frame template through at boot, and rejects the command with that validator's
+// own message (INVALID_SCALE_CONFIG) rather than storing a configuration whose
+// only symptom would be a scale that silently never reads.
+message ScaleSettings {
+  // enabled turns the serial reader on. Disabled = no port is opened, no
+  // ScaleReading is ever pushed, and the shell's weighed-item prompt is gated
+  // off (see TerminalConfig.scale).
+  bool   enabled                = 1;
+  // device is the serial node, e.g. "/dev/ttyUSB0" (ListDevicePorts enumerates
+  // the candidates with human-readable names so this need never be typed).
+  string device                 = 2;
+  // Serial line settings. The shipped defaults are the Athira counter scale's
+  // 9600 8N1.
+  int32  baud_rate              = 3;
+  int32  data_bits              = 4;  // 5 | 6 | 7 | 8
+  string parity                 = 5;  // "none" | "odd" | "even" | "mark" | "space"
+  int32  stop_bits              = 6;  // 1 | 2, or 15 meaning 1.5 (some scales use it)
+  // terminator ends one frame in the byte stream. It carries the escape FORM —
+  // "\n\r", two characters, backslash-n backslash-r — not raw control bytes:
+  // the engine expands those escapes exactly as it already does for a YAML or
+  // env-var value, and the escape form survives being displayed, logged and
+  // round-tripped through a text field, which a bare 0x0A does not. Real
+  // control bytes are also accepted and pass through unchanged.
+  string terminator             = 7;
+  // weight_pattern is the frame template: "{weight}" captures the number,
+  // "{stable:TOKEN}" captures a vendor stability token and declares which value
+  // of it means settled (hardware_flag mode only). Literal text around the
+  // placeholders is matched literally. Same escape treatment as terminator.
+  string weight_pattern         = 8;
+  // weight_unit is the unit the SCALE's own digits are in — "kg" or "g". The
+  // wire always carries grams (ScaleReading), so this says how to get there,
+  // and it is the difference between 270 g and 270 kg on a customer's bill.
+  string weight_unit            = 9;
+  // stability_mode selects how "settled" is decided, which is a property of the
+  // scale on the counter rather than of the software:
+  //   "repeat_count"  — settled once stability_repeat_count consecutive frames
+  //                     parse to the same value. Works with any scale.
+  //   "hardware_flag" — settled when weight_pattern's {stable:TOKEN} capture
+  //                     equals the declared token. Trusts the scale's own logic.
+  string stability_mode         = 10;
+  int32  stability_repeat_count = 11;
+}
+
+// SetScaleConfig replaces this device's whole scale configuration, persists it,
+// and restarts the serial reader on it — no engine restart, so the cashier sees
+// the new settings take effect (or fail to) while still standing at the screen
+// that set them. The engine replies with a fresh ConfigUpdated carrying the
+// EFFECTIVE result, or CommandRejected(INVALID_SCALE_CONFIG) with the
+// validator's message.
+message SetScaleConfig { ScaleSettings scale = 1; }
+
+// ListDevicePorts asks the engine which ports this box actually has, so neither
+// the scale's serial node nor the printer's device path has to be typed from
+// memory. The engine replies DevicePortsList. Enumeration is a HOST concern —
+// the engine owns device I/O, exactly as it owns the ports themselves — so the
+// shell never reads /dev or sysfs.
+message ListDevicePorts {}
+
+// DevicePortsList is the reply to ListDevicePorts.
+//
+// `error` is what separates "I looked and this box has no serial ports" from "I
+// could not look": both would otherwise arrive as two empty lists, and a screen
+// that cannot tell them apart turns one fault into two — it would offer to
+// repair a working box, or report nothing wrong with a broken one. Non-empty
+// error means the enumeration itself failed; the lists are then not evidence of
+// anything.
+message DevicePortsList {
+  repeated SerialPortInfo serial_ports    = 1; // candidate scale ports
+  repeated string         printer_devices = 2; // candidate receipt-printer nodes
+  string                  error           = 3; // enumeration failed; lists are not evidence
+}
+
+// SerialPortInfo is one serial port a scale could be on. description is the
+// human-readable USB identity (product / manufacturer, else vendor:product
+// ids), empty when the port is not a USB device or the OS says nothing about
+// it — "/dev/ttyUSB0" alone does not tell an installer which of two adapters is
+// the scale.
+message SerialPortInfo {
+  string device      = 1;
+  string description = 2;
 }
