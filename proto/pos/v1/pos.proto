@@ -278,6 +278,23 @@ message SubmitOrderRequest {
   // Empty when no named customer is attached to the order. Additive in v1.23.0;
   // tags 1–9 frozen.
   string customer_id = 10;
+  // The BUYER's GSTIN, for a B2B tax invoice, as it stood when this bill was
+  // settled. Empty on every B2C bill, which is the ordinary case.
+  //
+  // It travels on the BILL rather than being looked up from the customer at
+  // upload time, which is the same choice mrp_str makes one message down and for
+  // the same reason: an offline bill replayed days later must carry what the
+  // customer was actually invoiced under, not what the master record says now. A
+  // GSTIN is also the field most likely to be corrected after the fact, and
+  // re-reading it would silently restate a tax invoice that is already in the
+  // customer's hand.
+  //
+  // pos_customers deliberately gained no GSTIN column for this: a second mutable
+  // GSTIN one hop from contacts.gstin would be two names for one job. The server
+  // stores this verbatim on pos_orders.customer_gstin, under the same CHECK
+  // contacts.gstin and stores.gstin carry, and refuses a malformed value.
+  // Additive in v1.34.0; tags 1–10 frozen.
+  string customer_gstin = 11;
 }
 
 message OrderLine {
@@ -324,6 +341,26 @@ message OrderLine {
   // why the fallback cannot be reached by a till that has one.
   // Additive in v1.33.0; tags 1–8 frozen.
   string quantity_str   = 9; // decimal, in the item's sales unit
+  // The LOT (batch) this line sells, as a batch_numbers.id UUID string, chosen
+  // on the device at scan time. Empty for an item that is not batch-tracked,
+  // which is every item in most catalogues.
+  //
+  // Until this field existed a batch-tracked item could not be sold through POS
+  // AT ALL. The server-side plumbing was already complete and already refusing:
+  // PersistOrderLine has carried a BatchNumberID since the lot slice, passes it
+  // to item_batch_lot(…, 'sales', -1) in the same statement as the stock issue,
+  // and stamps the resolved lot onto the movement — but nothing could fill it, so
+  // every such sale came back as the typed BatchLotError. That refusal was
+  // correct and deliberate (fail closed: an un-lotted issue of a batch-tracked
+  // item is an untraceable medicine or an expired tin), and this field is what
+  // finally lets a till satisfy it rather than be refused by it.
+  //
+  // The server does NOT trust it blindly. item_batch_lot checks the lot belongs
+  // to this item, that the tenant's tracking mode allows the choice, and
+  // enforces earliest-expiry-first where FEFO is mandatory — so a device that
+  // sends the wrong lot is refused with the same typed error, not obeyed.
+  // Additive in v1.34.0; tags 1–9 frozen.
+  string lot_id         = 10; // batch_numbers.id UUID; empty if not batch-tracked
 }
 
 // Payment is one tender on the bill.
