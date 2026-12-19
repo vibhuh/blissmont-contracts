@@ -566,6 +566,22 @@ message SyncLogFlushResponse {
 
 message GetTerminalConfigRequest {
   string terminal_id = 1;
+
+  // known_logo_hash (v1.35.0) — the logo_hash the caller already holds bytes for,
+  // or empty if it holds none. The server answers with logo_hash ALWAYS and the
+  // logo BYTES only when they differ, so a 2 MiB image is not re-sent on every
+  // config refresh. See TerminalConfigSnapshot.logo.
+  //
+  // This is deliberately NOT the "known_hash + unchanged flag" shape that
+  // GetTerminalConfigVersion exists to avoid, and the difference is worth stating
+  // because the two look alike. There, an unchanged flag would make a wholly
+  // zero-valued snapshot a valid message, and a client ignoring the flag would
+  // read allow_discounts=false and no payment methods — a permissive-zero config.
+  // Here the omitted value is ONE optional blob whose absence is already
+  // meaningful, and logo_hash disambiguates the two absences: no logo at all is
+  // (hash empty, bytes empty), "you already have it" is (hash set, bytes empty).
+  // A client that ignores known_logo_hash entirely still gets correct bytes.
+  string known_logo_hash = 2;
 }
 
 message GetTerminalConfigVersionRequest {
@@ -785,6 +801,40 @@ message TerminalConfigSnapshot {
   // Set server-side from the layout-resolution query (terminal > store > company priority).
   // Tag 80 is the next free number (1–79 frozen).
   string receipt_layout_scope = 80;
+
+  // ── Company logo for the receipt (v1.35.0) ──────────────────────────────────
+  // The company's UPLOADED logo — print_settings.logo_storage_key, read out of
+  // object storage by the server — NOT companies.logo_url. Those are two different
+  // things and the distinction is the point: logo_url is a web asset for the admin
+  // UI, fetched over HTTP by a browser that has a network. A till prints offline,
+  // seconds after the sale, from cached config only, so a URL is useless to it —
+  // the bytes have to BE here. Same reasoning as date_format (field 74) and
+  // fiscal_year_start_month (field 78): what the device cannot ask for at print
+  // time must ride the snapshot.
+  //
+  // Three states, kept distinguishable by the hash:
+  //   no logo configured   → logo_hash "" , logo empty
+  //   caller already has it→ logo_hash set, logo empty   (known_logo_hash matched)
+  //   caller needs it      → logo_hash set, logo present
+  // So "logo empty" is never ambiguous, and a renderer reads "no logo" only from
+  // an empty HASH. Empty → the receipt prints without one; a till must print.
+  //
+  // ── Why logo_hash is in config_hash and the BYTES are not ───────────────────
+  // config_hash (field 75) is computed over this whole message with fetched_at
+  // and config_hash cleared. The logo BYTES are cleared for that computation too,
+  // and logo_hash is NOT. Both halves are load-bearing:
+  //   * logo_hash counted  → changing the logo changes config_hash, so a device
+  //     polling GetTerminalConfigVersion notices and refetches. Without it a new
+  //     logo would never reach a till that is otherwise up to date.
+  //   * bytes NOT counted  → whether the server inlined the bytes depends on the
+  //     CALLER's known_logo_hash, which is a property of the request, not of the
+  //     config. Counting them would give one config two different hashes depending
+  //     on who asked, and a device that had just applied the config would see a
+  //     hash it never stored and refetch on every single interval, for ever.
+  // Tags 81–83 are the next free numbers (1–80 frozen).
+  bytes  logo              = 81; // raw image bytes; empty per the table above
+  string logo_hash         = 82; // opaque; equality only, never parsed or ordered
+  string logo_content_type = 83; // "image/png" | "image/jpeg" | "image/webp"
 }
 
 // SaleColumn is one column of the terminal-local sale table (render choice).

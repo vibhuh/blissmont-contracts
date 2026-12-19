@@ -75,8 +75,42 @@ message Command {
     //    Settings page instead of by editing the install config file as root.
     SetScaleConfig      set_scale_config     = 36;
     ListDevicePorts     list_device_ports    = 37;
+    // ── Refused-upload recovery (v1.35.0) — the Retry button on the shell's
+    //    "needs attention" list. See RetryRefused below.
+    RetryRefused        retry_refused        = 38;
   }
 }
+
+// RetryRefused puts refused outbox entries back in the drain queue.
+//
+// A refused entry is one the SERVER rejected with a permanent answer — a stale
+// item id, a shift it does not recognise, an argument it will never accept. The
+// engine sets it aside after one attempt instead of retrying for ever (the
+// 2026-12-18 till: three bills, ~8,800 refusals each, all shown as "waiting"),
+// records the server's own message as the reason, and reports it in
+// SyncStatusChanged.refused_entries. It is NEVER deleted: the bill is settled,
+// printed and paid, and the only question is when it posts.
+//
+// That makes this command the OTHER half of a deliberate design. Setting an entry
+// aside is only acceptable if something can put it back, because the usual cause
+// is a server-side condition that a person then FIXES — the shift is re-opened,
+// the item is re-created, the catalogue is re-published. Without a Retry the
+// operator's only recourse would be to wait for a reconnect, and for a refusal
+// that a reconnect does not clear, there would be none at all.
+//
+// outbox_id empty = retry EVERY refused entry (the list's "Retry all"); set = that
+// one entry. Retrying an entry that is not refused, or an id that does not exist,
+// is a no-op rather than an error — the shell's list can always be one tick stale,
+// and a button that errors because the entry already recovered is worse than one
+// that quietly does nothing.
+//
+// The fresh SyncStatusChanged comes from the engine's SYNC LOOP on its next pass,
+// within one tick, not inline from the command. That is deliberate: the sync loop
+// is the only component that knows whether the till is online, and it recomputes
+// the whole breakdown. An inline reply would have to guess at `online`, and a
+// Retry that made the shell flash "offline" would be worse than the problem it
+// solves. So the list re-renders from truth rather than from the button press.
+message RetryRefused       { string outbox_id = 1; }
 
 message ScanItem            { string barcode = 1; }
 message AddLine             { string item_id = 1; string qty_str = 2; }
@@ -827,6 +861,26 @@ message TerminalConfig {
   // not which layer decided it.
   int32 paper_width_mm      = 61; // 58 | 80 | 104; 0 = renderer default
   bool  auto_print_receipt  = 62; // effective value (device override or server)
+
+  // ── Company logo (v1.35.0) ──────────────────────────────────────────────────
+  // Projected from pos.v1.TerminalConfigSnapshot.{logo,logo_hash,
+  // logo_content_type} — the company's UPLOADED logo (print_settings), not
+  // companies.logo_url.
+  //
+  // Unlike the server leg, the engine sends the bytes it holds on EVERY
+  // ConfigUpdated rather than diffing against what the shell has. The server leg
+  // is diffed because 2 MiB crosses a shop's internet connection; this leg is a
+  // local socket to a process on the same machine, and a conditional send here
+  // would buy nothing while adding a second place for the shell and the engine to
+  // disagree about which logo is current.
+  //
+  // logo_hash is forwarded so the shell can key an image cache on it (and so a
+  // support engineer can compare what the till holds against what the server
+  // says). Empty hash = no logo configured; the shell renders without one and the
+  // receipt prints without one. Tags 69–71 are the next free numbers (1–68 frozen).
+  bytes  logo              = 69;
+  string logo_hash         = 70; // opaque; equality only
+  string logo_content_type = 71; // "image/png" | "image/jpeg" | "image/webp"
 
   // reprint_requires_auth (v1.26.0): whether reprinting a historical bill requires
   // supervisor authorisation. "always" = always required; "never" (or absent) = permitted.
