@@ -75,8 +75,42 @@ message Command {
     //    Settings page instead of by editing the install config file as root.
     SetScaleConfig      set_scale_config     = 36;
     ListDevicePorts     list_device_ports    = 37;
+    // ── Refused-upload recovery (v1.35.0) — the Retry button on the shell's
+    //    "needs attention" list. See RetryRefused below.
+    RetryRefused        retry_refused        = 38;
   }
 }
+
+// RetryRefused puts refused outbox entries back in the drain queue.
+//
+// A refused entry is one the SERVER rejected with a permanent answer — a stale
+// item id, a shift it does not recognise, an argument it will never accept. The
+// engine sets it aside after one attempt instead of retrying for ever (the
+// 2026-12-18 till: three bills, ~8,800 refusals each, all shown as "waiting"),
+// records the server's own message as the reason, and reports it in
+// SyncStatusChanged.refused_entries. It is NEVER deleted: the bill is settled,
+// printed and paid, and the only question is when it posts.
+//
+// That makes this command the OTHER half of a deliberate design. Setting an entry
+// aside is only acceptable if something can put it back, because the usual cause
+// is a server-side condition that a person then FIXES — the shift is re-opened,
+// the item is re-created, the catalogue is re-published. Without a Retry the
+// operator's only recourse would be to wait for a reconnect, and for a refusal
+// that a reconnect does not clear, there would be none at all.
+//
+// outbox_id empty = retry EVERY refused entry (the list's "Retry all"); set = that
+// one entry. Retrying an entry that is not refused, or an id that does not exist,
+// is a no-op rather than an error — the shell's list can always be one tick stale,
+// and a button that errors because the entry already recovered is worse than one
+// that quietly does nothing.
+//
+// The fresh SyncStatusChanged comes from the engine's SYNC LOOP on its next pass,
+// within one tick, not inline from the command. That is deliberate: the sync loop
+// is the only component that knows whether the till is online, and it recomputes
+// the whole breakdown. An inline reply would have to guess at `online`, and a
+// Retry that made the shell flash "offline" would be worse than the problem it
+// solves. So the list re-renders from truth rather than from the button press.
+message RetryRefused       { string outbox_id = 1; }
 
 message ScanItem            { string barcode = 1; }
 message AddLine             { string item_id = 1; string qty_str = 2; }
@@ -487,6 +521,54 @@ message SyncStatusChanged {
   // Populated on every tick (same cadence as pending). Zero when online and the
   // outbox is empty; non-zero the moment any bill fails to drain.
   int64  oldest_pending_age_secs = 7;
+
+  // ── Refused entries (v1.35.0). Tags 1–7 are frozen. ─────────────────────────
+  //
+  // `pending` above stays the UNION of everything undrained and keeps that
+  // meaning: the shell's status line is written against it, and redefining a
+  // wire field to tidy a name changes what a cashier reads. These three are the
+  // breakdown, and the reason they exist is that the union cannot express the
+  // difference between work that is waiting and work the server has REFUSED.
+  //
+  // A till sat for 18 hours on 18 December 2026 showing "5 bills waiting to
+  // sync" while three of those bills were being refused every 5 seconds with
+  // PermissionDenied (the shift they named had been lost in a server restore)
+  // and the other two were correctly waiting behind them. "Waiting" is what you
+  // say about a slow network. Nothing on any surface said the server had
+  // answered, let alone what it had said — the engine retried a permanent
+  // refusal 8,809 times and the shell called it patience.
+  //
+  // pending_only / failed / refused are DISJOINT and sum to `pending`:
+  //   pending_only — never attempted, or deferred on an unresolved dependency
+  //   failed       — attempted, failed for a reason that may yet clear, retrying
+  //                  on a backoff
+  //   refused      — the server gave a permanent answer, or kept failing for 24h.
+  //                  SET ASIDE: no longer retried, never deleted, and returned
+  //                  to the queue only by an explicit operator retry.
+  int32  pending_only            = 8;
+  int32  failed                  = 9;
+  int32  refused                 = 10;
+
+  // refused_entries carries WHAT was refused and WHY, because a count alone sends
+  // an operator to a log file. One entry per set-aside item, newest first. The
+  // engine caps the list (20) — the count above is authoritative for "how many".
+  repeated RefusedEntry refused_entries = 11;
+}
+
+// RefusedEntry is one set-aside outbox item, as the shell must show it: what it
+// was, which bill it belongs to, and the server's own words.
+//
+// reason is the server's message VERBATIM, never a re-phrasing. The engine does
+// not know what "terminal not permitted for this shift_id" means for this till's
+// day; the person reading it does, and a paraphrase would have cost them the one
+// clue that named the field. Added v1.35.0.
+message RefusedEntry {
+  string entity_type = 1; // "order" | "refund" | "shift_open" | "shift_close" | "cash_movement" | "eod" | "reprint"
+  string entity_id   = 2; // the device-local id, for support to quote
+  string receipt_no  = 3; // the bill's number when the entity has one, else empty
+  string reason      = 4; // the server's message, verbatim
+  string refused_at  = 5; // RFC3339, device clock
+  int32  attempts    = 6; // how many times it was tried before being set aside
 }
 
 message OrderSettled {
@@ -779,6 +861,26 @@ message TerminalConfig {
   // not which layer decided it.
   int32 paper_width_mm      = 61; // 58 | 80 | 104; 0 = renderer default
   bool  auto_print_receipt  = 62; // effective value (device override or server)
+
+  // ── Company logo (v1.35.0) ──────────────────────────────────────────────────
+  // Projected from pos.v1.TerminalConfigSnapshot.{logo,logo_hash,
+  // logo_content_type} — the company's UPLOADED logo (print_settings), not
+  // companies.logo_url.
+  //
+  // Unlike the server leg, the engine sends the bytes it holds on EVERY
+  // ConfigUpdated rather than diffing against what the shell has. The server leg
+  // is diffed because 2 MiB crosses a shop's internet connection; this leg is a
+  // local socket to a process on the same machine, and a conditional send here
+  // would buy nothing while adding a second place for the shell and the engine to
+  // disagree about which logo is current.
+  //
+  // logo_hash is forwarded so the shell can key an image cache on it (and so a
+  // support engineer can compare what the till holds against what the server
+  // says). Empty hash = no logo configured; the shell renders without one and the
+  // receipt prints without one. Tags 69–71 are the next free numbers (1–68 frozen).
+  bytes  logo              = 69;
+  string logo_hash         = 70; // opaque; equality only
+  string logo_content_type = 71; // "image/png" | "image/jpeg" | "image/webp"
 
   // reprint_requires_auth (v1.26.0): whether reprinting a historical bill requires
   // supervisor authorisation. "always" = always required; "never" (or absent) = permitted.
