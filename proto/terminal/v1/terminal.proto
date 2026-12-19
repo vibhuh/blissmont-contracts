@@ -487,6 +487,54 @@ message SyncStatusChanged {
   // Populated on every tick (same cadence as pending). Zero when online and the
   // outbox is empty; non-zero the moment any bill fails to drain.
   int64  oldest_pending_age_secs = 7;
+
+  // ── Refused entries (v1.35.0). Tags 1–7 are frozen. ─────────────────────────
+  //
+  // `pending` above stays the UNION of everything undrained and keeps that
+  // meaning: the shell's status line is written against it, and redefining a
+  // wire field to tidy a name changes what a cashier reads. These three are the
+  // breakdown, and the reason they exist is that the union cannot express the
+  // difference between work that is waiting and work the server has REFUSED.
+  //
+  // A till sat for 18 hours on 18 December 2026 showing "5 bills waiting to
+  // sync" while three of those bills were being refused every 5 seconds with
+  // PermissionDenied (the shift they named had been lost in a server restore)
+  // and the other two were correctly waiting behind them. "Waiting" is what you
+  // say about a slow network. Nothing on any surface said the server had
+  // answered, let alone what it had said — the engine retried a permanent
+  // refusal 8,809 times and the shell called it patience.
+  //
+  // pending_only / failed / refused are DISJOINT and sum to `pending`:
+  //   pending_only — never attempted, or deferred on an unresolved dependency
+  //   failed       — attempted, failed for a reason that may yet clear, retrying
+  //                  on a backoff
+  //   refused      — the server gave a permanent answer, or kept failing for 24h.
+  //                  SET ASIDE: no longer retried, never deleted, and returned
+  //                  to the queue only by an explicit operator retry.
+  int32  pending_only            = 8;
+  int32  failed                  = 9;
+  int32  refused                 = 10;
+
+  // refused_entries carries WHAT was refused and WHY, because a count alone sends
+  // an operator to a log file. One entry per set-aside item, newest first. The
+  // engine caps the list (20) — the count above is authoritative for "how many".
+  repeated RefusedEntry refused_entries = 11;
+}
+
+// RefusedEntry is one set-aside outbox item, as the shell must show it: what it
+// was, which bill it belongs to, and the server's own words.
+//
+// reason is the server's message VERBATIM, never a re-phrasing. The engine does
+// not know what "terminal not permitted for this shift_id" means for this till's
+// day; the person reading it does, and a paraphrase would have cost them the one
+// clue that named the field. Added v1.35.0.
+message RefusedEntry {
+  string entity_type = 1; // "order" | "refund" | "shift_open" | "shift_close" | "cash_movement" | "eod" | "reprint"
+  string entity_id   = 2; // the device-local id, for support to quote
+  string receipt_no  = 3; // the bill's number when the entity has one, else empty
+  string reason      = 4; // the server's message, verbatim
+  string refused_at  = 5; // RFC3339, device clock
+  int32  attempts    = 6; // how many times it was tried before being set aside
 }
 
 message OrderSettled {

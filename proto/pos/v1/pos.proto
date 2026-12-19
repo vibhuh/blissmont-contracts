@@ -31,6 +31,38 @@ service PosService {
   // Product cache sync (server-streaming — terminal pulls on boot)
   rpc SyncProducts(SyncProductsRequest) returns (stream ProductCacheItem);
 
+  // Catalogue generation probe (v1.35.0). Returns an opaque token identifying the
+  // PUBLISHED CATALOGUE LINEAGE the terminal's store is reading from. A terminal
+  // whose stored token differs from this one must discard its product cache and
+  // re-pull the whole catalogue, rather than asking for a delta.
+  //
+  // WHY A LINEAGE TOKEN AND NOT A TIMESTAMP OR A COUNT. SyncProducts is a cursor
+  // delta over updated_at: it can only ever say "here is what changed since you
+  // last asked", so it is structurally incapable of mentioning a row that has
+  // CEASED TO EXIST. The device therefore keeps such a row forever, and on
+  // 18 December 2026 one till's cache held six items under ids its server had
+  // never heard of — the quick-key grid showed E2E-PRD-01, E2E-PRD-02 and
+  // E2E-SRV-01 twice each, and a bill rung off a stale key carried an item_id
+  // that failed the server's foreign key.
+  //
+  // The cause was a server restored from a rebuild: new database, re-seeded
+  // items, new ids. No content-derived value can detect that — max(updated_at)
+  // and the row count both survive a restore unchanged, which is exactly the
+  // case this has to catch. So the token is minted fresh on every publish and
+  // identifies WHICH published catalogue these rows came from, not how fresh
+  // they are. Two consequences, both wanted: a genuine point-in-time restore of
+  // the SAME database restores the same token and the device correctly keeps its
+  // cache; a restore to before a publish moves the token backwards, which is a
+  // mismatch like any other and re-pulls.
+  //
+  // A SEPARATE RPC rather than a field on SyncProductsRequest, for the reason
+  // GetTerminalConfigVersion gives below: a "generation" field on the stream's
+  // item type would be repeated on every row and absent from an empty stream,
+  // and an empty stream is the healthy steady state. One cheap unary call per
+  // reconnect keeps "the device has the wrong catalogue" unrepresentable as
+  // silence.
+  rpc GetCatalogueGeneration(GetCatalogueGenerationRequest) returns (CatalogueGeneration);
+
   // Operator credential sync (server-streaming — terminal pulls on boot).
   // Mirrors SyncProducts: the device caches the tenant's POS operators so
   // Begin-Day PIN login is bcrypt-verified LOCALLY, fully offline (a till must
@@ -135,8 +167,22 @@ message HeartbeatRequest {
 // separate bills column for the other one.
 message SyncBacklog {
   int32 pending_sync_count      = 1; // entries awaiting a first successful upload
-  int64 oldest_pending_age_secs = 2; // age of the oldest pending-or-failed entry; 0 = queue empty
+  int64 oldest_pending_age_secs = 2; // age of the oldest undrained entry; 0 = queue empty
   int32 failed_sync_count       = 3; // entries that have failed at least one drain attempt
+
+  // refused_sync_count is work the server gave a PERMANENT answer to, or that kept
+  // failing for 24 hours: set aside, no longer retried, and waiting for a person.
+  //
+  // Added v1.35.0 because the two counts above stopped covering the queue the
+  // moment a third terminal state existed, and the paragraph above promises a
+  // dashboard it may add them for a total. Without this field that promise
+  // silently becomes false and the Terminal Fleet table UNDER-REPORTS exactly the
+  // work most in need of attention — the opposite of what the pair was for.
+  //
+  // A till reporting 0 here on an old build is indistinguishable from one with
+  // nothing refused, which is the usual proto3 hazard; it is acceptable here only
+  // because an old build HAS no refused state, so zero is the truth for it.
+  int32 refused_sync_count      = 4;
 }
 
 message HeartbeatResponse {
@@ -210,6 +256,21 @@ message ShiftResponse {
 message SyncProductsRequest {
   string terminal_id    = 1;
   string last_synced_at = 2; // RFC3339; empty for full sync
+}
+
+// GetCatalogueGenerationRequest carries no terminal id ON PURPOSE. The catalogue
+// is scoped to the authenticated terminal's store warehouse, so the identity has
+// to be the resolver-verified one (§24/§25) — a device that could name its own
+// terminal here could name another store's. Added v1.35.0.
+message GetCatalogueGenerationRequest {}
+
+// CatalogueGeneration identifies which published catalogue the calling terminal's
+// store is reading from. See GetCatalogueGeneration above for why this is a
+// lineage token rather than a content hash or a timestamp. Added v1.35.0.
+message CatalogueGeneration {
+  string generation      = 1; // opaque; compare for equality, never parse or order
+  string published_at    = 2; // RFC3339 — when this generation was published
+  string server_time_utc = 3; // RFC3339 — for clock-skew detection, as TerminalConfigVersion
 }
 
 message ProductCacheItem {
